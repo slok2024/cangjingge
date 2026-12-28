@@ -2,6 +2,10 @@
 
 本目录收录了开源仓库 [garychowcmu/daizhigev20](https://github.com/garychowcmu/daizhigev20)（殆知阁古代文献）的全部书籍原文，并配套制作了可逐级浏览的本地古籍库页面、全文检索服务和 SQLite 索引库。**全部原文均已存入 `古籍总库.sqlite`，运行时不再需要任何额外的原文文件。**
 
+
+<img width="1920" height="2263" alt="image" src="https://github.com/user-attachments/assets/3854b517-91e5-4837-9c54-510c08602959" />
+
+
 **全库规模：** 15,694 部典籍 · 17.43 亿字 · 原文约 4.79 GB · 自动分节 313,303 节 · 十个分藏（儒、史、子、集、诗、佛、道、医、易、艺）· 189 个目录节点。
 
 ---
