@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>古籍总览 · 数据库配置</title>
+<style>
+:root{color-scheme:light dark;--bg:#f5f0e8;--card:#fff;--text:#2c2416;--muted:#7a7265;--border:#d4c5a9;--accent:#8b5e3c;--accent-hover:#6b3f22;--input-bg:#faf7f0;--danger:#c0392b}
+@media(prefers-color-scheme:dark){:root{--bg:#1e1b16;--card:#2a2520;--text:#e0d8cc;--muted:#8a8070;--border:#3d3528;--accent:#c89b6e;--accent-hover:#e0b88a;--input-bg:#252118;--danger:#e74c3c}}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font:15px/1.6 "Segoe UI","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--text);min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:32px;max-width:560px;width:100%;box-shadow:0 2px 12px rgba(0,0,0,.06)}
+h1{font-size:22px;margin-bottom:4px}
+h2{font-size:14px;color:var(--muted);font-weight:400;margin-bottom:24px}
+h3{font-size:15px;margin:24px 0 12px}
+p{color:var(--muted);margin-bottom:8px}
+.db-row{display:flex;align-items:center;padding:10px 14px;border:1px solid var(--border);border-radius:8px;margin-bottom:8px;cursor:pointer;transition:background .15s}
+.db-row:hover{background:var(--input-bg)}
+.db-row .info{flex:1;min-width:0}
+.db-row .name{font-weight:600;word-break:break-all;font-size:14px}
+.db-row .meta{font-size:12px;color:var(--muted);margin-top:2px}
+.db-row .arrow{color:var(--accent);font-size:18px;margin-left:12px;flex-shrink:0}
+.input-row{display:flex;gap:8px}
+input{flex:1;padding:10px 14px;border:1px solid var(--border);border-radius:8px;font-size:14px;background:var(--input-bg);color:var(--text);outline:none}
+input:focus{border-color:var(--accent)}
+button{padding:10px 20px;background:var(--accent);color:#fff;border:none;border-radius:8px;cursor:pointer;font-size:14px;font-weight:600;white-space:nowrap;transition:background .15s}
+button:hover{background:var(--accent-hover)}
+button:disabled{opacity:.5;cursor:default}
+#status{margin-top:16px;padding:10px 14px;border-radius:8px;font-size:13px;display:none}
+#status.error{display:block;background:#fdecea;color:var(--danger)}
+#status.info{display:block;background:#e8f4e8;color:#2d6a2d}
+.empty{text-align:center;color:var(--muted);padding:16px;font-size:13px}
+.loading{text-align:center;color:var(--muted);padding:8px;font-size:13px}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>📚 古籍总览 · Go 版</h1>
+  <h2>数据库配置 — 请选择或指定古籍总库.sqlite 的位置</h2>
+
+  <h3>🔍 附近找到的数据库</h3>
+  <div id="db-list"><div class="loading">正在扫描…</div></div>
+
+  <h3>📂 手动指定路径</h3>
+  <div class="input-row">
+    <input id="db-path" type="text" placeholder="例如：F:\古代\藏经阁\古籍总库.sqlite">
+    <button onclick="loadDB(document.getElementById('db-path').value)">加载</button>
+  </div>
+  <div id="status"></div>
+  <p style="margin-top:20px;font-size:12px;color:var(--muted)">
+    提示：加载数据库后会自动跳转到古籍总览首页。也可以使用 <code>--db</code> 命令行参数直接指定路径。
+  </p>
+</div>
+<script>
+const st=document.getElementById('status');
+const list=document.getElementById('db-list');
+
+function showStatus(msg,cls){
+  st.textContent=msg;st.className=cls;st.style.display='block';
+  setTimeout(()=>{st.style.display='none'},5000);
+}
+
+async function loadDB(path){
+  if(!path){showStatus('请输入数据库路径','error');return}
+  const btn=document.querySelector('button');
+  btn.disabled=true;btn.textContent='加载中…';
+  try{
+    const r=await fetch('/api/load-db?path='+encodeURIComponent(path));
+    const d=await r.json();
+    if(r.ok&&d.ok){
+      showStatus('数据库已加载，正在跳转…','info');
+      setTimeout(()=>{location.href='/'},600);
+    }else{
+      showStatus('加载失败：'+(d.error||'未知错误'),'error');
+      btn.disabled=false;btn.textContent='加载';
+    }
+  }catch(e){
+    showStatus('请求失败：'+e.message,'error');
+    btn.disabled=false;btn.textContent='加载';
+  }
+}
+
+fetch('/api/scan-dbs').then(r=>r.json()).then(data=>{
+  if(!data.dbs||data.dbs.length===0){
+    list.innerHTML='<div class="empty">未在附近目录找到 .sqlite 文件，请手动指定路径</div>';
+    return;
+  }
+  list.innerHTML=data.dbs.map(d=>{
+    let meta=[];
+    if(d.size_mb!=null)meta.push((d.size_mb/1).toFixed(0)+' MB');
+    if(d.type)meta.push(d.type);
+    return '<div class="db-row" onclick="loadDB(\''+d.path.replace(/'/g,"\\'")+'\')">'+
+      '<div class="info"><div class="name">'+esc(d.path)+'</div>'+
+      (meta.length?'<div class="meta">'+meta.join(' · ')+'</div>':'')+
+      '</div><div class="arrow">→</div></div>';
+  }).join('');
+}).catch(e=>{list.innerHTML='<div class="error">扫描失败：'+esc(e.message)+'</div>'});
+
+function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+</script>
+</body>
+</html>
