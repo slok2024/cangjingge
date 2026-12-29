@@ -24,6 +24,7 @@ type App struct {
 
 	// 设置模式：未载入数据库时使用
 	noBloom bool
+	workers int
 	exeDir  string
 }
 
@@ -295,7 +296,7 @@ func (a *App) apiLoadDB(w http.ResponseWriter, r *http.Request) {
 	}
 
 	fmt.Println("正在载入数据库：" + path_)
-	store, err := OpenStore(path_, a.noBloom)
+	store, err := OpenStore(path_, a.noBloom, a.workers)
 	if err != nil {
 		a.sendError(w, 500, "载入数据库失败："+err.Error())
 		return

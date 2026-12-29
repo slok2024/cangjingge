@@ -185,23 +185,47 @@ func buildDSNWithCache(path string, cacheKB int) string {
 	return "file:" + p + "?" + strings.Join(params, "&")
 }
 
-func OpenStore(dbPath string, noBloom bool) (*Store, error) {
+// defaultWorkers 返回当前平台的默认并发数（64 位最多 12，32 位最多 4）。
+func defaultWorkers() int {
+	n := runtime.NumCPU()
+	limit := 12
+	if runtime.GOARCH == "386" {
+		limit = 4
+	}
+	if n > limit {
+		n = limit
+	}
+	if n < 2 {
+		n = 2
+	}
+	return n
+}
+
+// clampWorkers 把用户指定的并发数限制在合理范围（<=0 表示自动）。
+func clampWorkers(w int) int {
+	if w <= 0 {
+		return defaultWorkers()
+	}
+	maxW := 32
+	if runtime.GOARCH == "386" {
+		maxW = 8
+	}
+	if w > maxW {
+		w = maxW
+	}
+	if w < 1 {
+		w = 1
+	}
+	return w
+}
+
+func OpenStore(dbPath string, noBloom bool, workers int) (*Store, error) {
 	db, err := sql.Open("sqlite", buildDSN(dbPath))
 	if err != nil {
 		return nil, err
 	}
 	// 并发数用于内部 worker 池；连接数预留富余以应对多用户并发访问
-	workers := runtime.NumCPU()
-	limit := 12
-	if runtime.GOARCH == "386" {
-		limit = 4
-	}
-	if workers > limit {
-		workers = limit
-	}
-	if workers < 2 {
-		workers = 2
-	}
+	workers = clampWorkers(workers)
 	maxConns := workers + 8
 	if maxConns < 16 {
 		maxConns = 16
