@@ -2823,12 +2823,12 @@ body.reader-open { overflow: hidden; }
       '<div class="about-grid">' +
         '<div class="about-stat"><b>' + fmtInt(st.total_books) + '</b><span>部典籍 · 原仓库完整收录</span></div>' +
         '<div class="about-stat"><b>' + fmtChars(st.total_chars) + '</b><span>正文篇幅 · 约 ' + fmtInt(st.total_chars) + ' 字</span></div>' +
-        '<div class="about-stat"><b>' + fmtBytes(st.total_bytes) + '</b><span>原始 TXT · 保存于 F:\\古代</span></div>' +
+        '<div class="about-stat"><b>' + fmtBytes(st.total_bytes) + '</b><span>原始 TXT · 保存于 SQLite 数据库</span></div>' +
         '<div class="about-stat"><b>' + fmtInt(st.total_sections) + '</b><span>阅读分节 · ' + fmtInt(st.folder_count) + ' 个目录节点</span></div>' +
       '</div>' +
-      '<p class="about-text"><b>数据来源：</b>殆知阁古代文献开源仓库 <span style="word-break:break-all">garychowcmu/daizhigev20</span>。全部原典按原目录结构保存在 <b>F:\\古代</b>，未改动原始 TXT。</p>' +
-      '<p class="about-text"><b>本地增强：</b>本页面配套 <b>古籍总库.sqlite</b> 离线数据库与轻量本地服务，提供目录逐级浏览、十藏统计、全库全文检索、章节导航、书内检索、阅读偏好记忆、收藏、书签与摘录。所有请求只在本机 <b>127.0.0.1</b> 处理，不上传数据。</p>' +
-      '<p class="about-text"><b>使用说明：</b>在线模式请双击 <b>启动古籍库.bat</b>；直接双击 <b>古籍总览.html</b> 会进入离线目录模式。作品版权归原作者与整理者所有，本工具仅供个人学习、检索与阅读。</p>' +
+      '<p class="about-text"><b>数据来源：</b>殆知阁古代文献开源仓库 <span style="word-break:break-all">garychowcmu/daizhigev20</span>。全部原典按原目录结构保存在 <b>古籍总库.sqlite</b> 数据库中。</p>' +
+      '<p class="about-text"><b>本地增强：</b>本页面配套 Go 版轻量本地服务，提供目录逐级浏览、十藏统计、全库全文检索、章节导航、书内检索、阅读偏好记忆、收藏、书签与摘录。所有请求仅在本地服务处理，不上传数据。</p>' +
+      '<p class="about-text"><b>使用说明：</b>在线模式请双击 <b>启动古籍库-go版.bat</b>（或直接运行 exe）；未找到数据库时会自动打开配置页面。关闭命令窗口即停止服务。作品版权归原作者与整理者所有，本工具仅供个人学习、检索与阅读。</p>' +
       '<p class="about-text" style="color:var(--muted);font-size:11.5px">索引构建时间：' + esc(st.built_at || '—') + ' · 检索引擎：SQLite FTS5 二元切分索引</p>',
       '.modal-close'
     );
