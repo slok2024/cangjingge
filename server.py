@@ -115,6 +115,7 @@ CACHE_LOCK = threading.Lock()
 VERIFY_POOL = None
 _DB_GENERATION = 0
 _THREAD_DB = threading.local()
+VERIFY_WORKERS = 0  # 复核线程池大小：0 = 自动（按 CPU 核数，上限 12）
 
 CJK_CLASS = r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
 CJK_RUN_RE = re.compile(f"[{CJK_CLASS}]+")
@@ -236,7 +237,11 @@ def load_library(db_path=None):
     _DB_GENERATION += 1
     if VERIFY_POOL is not None:
         VERIFY_POOL.shutdown(wait=False)
-    VERIFY_POOL = ThreadPoolExecutor(max_workers=min(12, (os.cpu_count() or 4)), thread_name_prefix="verify")
+    if VERIFY_WORKERS > 0:
+        pool_size = max(1, min(12, VERIFY_WORKERS))
+    else:
+        pool_size = min(12, (os.cpu_count() or 4))
+    VERIFY_POOL = ThreadPoolExecutor(max_workers=pool_size, thread_name_prefix="verify")
 
 
 def is_db_loaded():
@@ -920,6 +925,74 @@ class Handler(BaseHTTPRequestHandler):
         self.send_bytes(data, "text/plain; charset=utf-8", extra=extra)
 
 
+# ---------------- 配置文件 ----------------
+
+CONFIG_PATH = BASE / "config.json"
+DEFAULT_CONFIG = {"port": 8765, "workers": 0, "bind": "0.0.0.0", "db": "", "auto_browser": True}
+
+
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    try:
+        if CONFIG_PATH.is_file():
+            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                cfg.update({k: data[k] for k in cfg if k in data})
+    except Exception:
+        pass
+    try:
+        cfg["port"] = int(cfg["port"])
+        if not (1 <= cfg["port"] <= 65535):
+            cfg["port"] = 8765
+    except Exception:
+        cfg["port"] = 8765
+    try:
+        cfg["workers"] = max(0, int(cfg["workers"]))
+    except Exception:
+        cfg["workers"] = 0
+    if cfg["bind"] not in ("0.0.0.0", "127.0.0.1"):
+        cfg["bind"] = "0.0.0.0"
+    cfg["db"] = str(cfg.get("db") or "").strip()
+    cfg["auto_browser"] = bool(cfg.get("auto_browser", True))
+    return cfg
+
+
+def save_config(cfg):
+    try:
+        CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return True
+    except Exception as exc:
+        qlog("[config] 保存失败：", exc)
+        return False
+
+
+def local_ips():
+    """返回本机的局域网 IPv4 地址列表（不产生实际网络流量）。"""
+    ips = []
+    try:
+        hostname = socket.gethostname()
+        for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
+            ip = info[4][0]
+            if ip.startswith("127.") or ip.startswith("169.254.") or ip in ips:
+                continue
+            ips.append(ip)
+    except OSError:
+        pass
+    if not ips:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                s.connect(("10.255.255.255", 1))
+                ip = s.getsockname()[0]
+                if not ip.startswith("127."):
+                    ips.append(ip)
+            finally:
+                s.close()
+        except OSError:
+            pass
+    return ips
+
+
 # ---------------- 主入口 ----------------
 
 def find_free_port(host="0.0.0.0", start=8765, tries=40):
@@ -934,50 +1007,52 @@ def find_free_port(host="0.0.0.0", start=8765, tries=40):
     raise RuntimeError("找不到可用端口")
 
 
-def main():
-    global DB_PATH, HTML_PATH
+class Service:
+    """可反复启停的 HTTP 服务（供命令行与图形界面共用）。"""
 
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
-    except Exception:
-        pass
+    def __init__(self, bind_addr, port):
+        self.bind_addr = bind_addr
+        self.requested_port = port
+        self.port = port
+        self.server = None
+        self.thread = None
+        self.actual_port = None
+        self.fallback = False
+        self.setup_mode = False
 
-    ap = argparse.ArgumentParser(description="殆知阁·古籍总览 本地服务")
-    ap.add_argument("--port", type=int, default=8765, help="监听端口（默认 8765）")
-    ap.add_argument("--bind", type=str, default="0.0.0.0", help="监听地址：0.0.0.0 允许局域网访问，127.0.0.1 仅限本机")
-    ap.add_argument("--db", type=str, default="", help="指定古籍总库.sqlite 的完整路径")
-    ap.add_argument("--no-browser", action="store_true", help="不自动打开浏览器")
-    args = ap.parse_args()
+    def running(self):
+        return self.server is not None
 
-    # 定位数据库
-    db_path = args.db.strip() if args.db else None
-    if not db_path:
-        db_path = locate_db(BASE)
-    if not db_path:
-        qlog(f"未找到 古籍总库.sqlite（已查找 {BASE} 及其上级目录）。")
-        qlog("进入数据库配置模式…")
-        DB_PATH = None
-        HTML_PATH = None
-        run_setup_mode(args.bind, args.port, args.no_browser)
-        return
+    def start(self, bind_addr, port):
+        if self.server is not None:
+            raise RuntimeError("服务已经在运行，请先停止")
+        actual = find_free_port(bind_addr, port)
+        ThreadingHTTPServer.allow_reuse_address = True
+        server = ThreadingHTTPServer((bind_addr, actual), Handler)
+        server.daemon_threads = True
+        t = threading.Thread(target=server.serve_forever, name="http-server", daemon=True)
+        t.start()
+        self.bind_addr = bind_addr
+        self.requested_port = port
+        self.port = actual
+        self.actual_port = actual
+        self.fallback = actual != port
+        self.server = server
+        self.thread = t
 
-    # 定位 HTML
-    db_dir = Path(db_path).parent
-    html_candidate = db_dir / "古籍总览.html"
-    if html_candidate.is_file():
-        HTML_PATH = str(html_candidate)
-    else:
-        HTML_PATH = str(BASE / "古籍总览.html")
-
-    DB_PATH = db_path
-
-    # 加载
-    qlog("正在载入古籍目录与索引…")
-    load_library()
-    qlog(f"已载入 {STATS['total_books']:,} 部典籍 / {STATS['total_chars']/1e8:.2f} 亿字 / {STATS['total_bytes']/1024**3:.2f} GB")
-
-    # 启动
-    run_normal_mode(args.bind, args.port, args.no_browser)
+    def stop(self):
+        srv = self.server
+        self.server = None
+        self.thread = None
+        if srv is not None:
+            try:
+                srv.shutdown()
+            except Exception:
+                pass
+            try:
+                srv.server_close()
+            except Exception:
+                pass
 
 
 def run_normal_mode(bind_addr, start_port, no_browser):
@@ -990,6 +1065,11 @@ def run_normal_mode(bind_addr, start_port, no_browser):
     qlog("  殆知阁 · 古籍总览 已启动（Python 版）")
     qlog(f"  {url}")
     qlog(f"  监听地址：{bind_addr}  |  可用范围：{host_display}")
+    if bind_addr == "0.0.0.0":
+        for ip in local_ips():
+            qlog(f"  局域网访问：http://{ip}:{port}/")
+    if VERIFY_WORKERS > 0:
+        qlog(f"  并发数：{VERIFY_WORKERS}")
     qlog("  关闭此窗口或按 Ctrl+C 即可停止服务")
     qlog("=" * 56)
     if not no_browser:
@@ -1024,6 +1104,389 @@ def run_setup_mode(bind_addr, start_port, no_browser):
         server.server_close()
         if VERIFY_POOL:
             VERIFY_POOL.shutdown(wait=False)
+
+
+def _prepare_db(db_path):
+    """设置 DB_PATH / HTML_PATH 并载入书目索引。"""
+    global DB_PATH, HTML_PATH
+    db_dir = Path(db_path).parent
+    candidate = db_dir / "古籍总览.html"
+    if candidate.is_file():
+        HTML_PATH = str(candidate)
+    else:
+        alt = BASE / "古籍总览.html"
+        if alt.is_file():
+            HTML_PATH = str(alt)
+    DB_PATH = db_path
+    load_library()
+
+
+def _console_process_count():
+    """当前控制台附着的进程数：双击 exe 时为 2（PyInstaller 引导进程 + 本体），在 cmd / bat 中运行会更多。"""
+    if os.name != "nt":
+        return 0
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        if not kernel32.GetConsoleWindow():
+            return 0
+        buf = (ctypes.c_uint32 * 16)()
+        return int(kernel32.GetConsoleProcessList(buf, 16))
+    except Exception:
+        return 0
+
+
+def _hide_own_console(root=None):
+    """双击 exe 进入界面模式时隐藏随附的控制台窗口（在终端里运行时保留）。"""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        user32 = ctypes.windll.user32
+        hwnd = kernel32.GetConsoleWindow()
+        if not hwnd:
+            return
+        # 双击 exe 时控制台由程序独占（单文件模式为引导进程 + 本体，共 2 个）；在 cmd / bat 里会多出父 shell
+        if _console_process_count() <= 2:
+            user32.ShowWindow(hwnd, 0)
+    except Exception:
+        pass
+
+
+def _is_double_click_launch():
+    """判断是否为“无参数直接双击 exe”启动（此时应打开图形界面而不是命令行窗口）。"""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        if not kernel32.GetConsoleWindow():
+            return True  # pythonw / 无控制台，直接进界面
+        if not getattr(sys, "frozen", False):
+            return False  # 源码方式在命令行运行 python server.py 时保持命令行模式
+        # 打包后的单文件 exe：双击时控制台只有引导进程 + 本体两个进程；从 cmd / bat 启动会多出父 shell
+        return _console_process_count() <= 2
+    except Exception:
+        return False
+
+
+def run_gui():
+    """图形界面：设置端口、并发数、数据库路径等，一键启停服务。使用标准库 tkinter。"""
+    try:
+        _hide_own_console()
+    except Exception:
+        pass
+    import queue
+    import tkinter as tk
+    from tkinter import ttk, filedialog, messagebox
+
+    cfg = load_config()
+    if not cfg["db"]:
+        found = locate_db(BASE)
+        if found:
+            cfg["db"] = found
+
+    root = tk.Tk()
+    root.title("古籍总览 · 服务控制台（Python 版）")
+    root.geometry("760x425")
+    root.minsize(700, 400)
+    try:
+        ico = None
+        if getattr(sys, "frozen", False):
+            mp = getattr(sys, "_MEIPASS", "")
+            if mp and (Path(mp) / "123.ico").is_file():
+                ico = Path(mp) / "123.ico"
+        if ico is None and (BASE / "123.ico").is_file():
+            ico = BASE / "123.ico"
+        if ico is not None:
+            root.iconbitmap(default=str(ico))
+    except Exception:
+        pass
+    try:
+        _hide_own_console(root)
+    except Exception:
+        pass
+
+    state = {"running": False, "setup": False, "port": cfg["port"], "fallback": False, "db": cfg["db"]}
+    ui_queue = queue.Queue()
+    svc = Service(cfg["bind"], cfg["port"])
+
+    frm = ttk.Frame(root, padding=14)
+    frm.pack(fill="both", expand=True)
+
+    v_db = tk.StringVar(value=cfg["db"])
+    v_port = tk.StringVar(value=str(cfg["port"]))
+    v_workers = tk.StringVar(value=str(cfg["workers"]))
+    v_lan = tk.BooleanVar(value=(cfg["bind"] == "0.0.0.0"))
+    v_browser = tk.BooleanVar(value=bool(cfg["auto_browser"]))
+
+    row = 0
+    ttk.Label(frm, text="数据库文件：").grid(row=row, column=0, sticky="w", pady=5)
+    ttk.Entry(frm, textvariable=v_db).grid(row=row, column=1, columnspan=3, sticky="ew", padx=6, pady=5)
+    ttk.Button(frm, text="浏览…", command=lambda: on_browse()).grid(row=row, column=4, padx=2, pady=5)
+    ttk.Button(frm, text="自动查找", command=lambda: on_scan()).grid(row=row, column=5, padx=2, pady=5)
+
+    row += 1
+    ttk.Label(frm, text="监听端口：").grid(row=row, column=0, sticky="w", pady=5)
+    ttk.Entry(frm, textvariable=v_port, width=10).grid(row=row, column=1, sticky="w", padx=6, pady=5)
+    ttk.Label(frm, text="并发数（0=自动）：").grid(row=row, column=2, sticky="e", pady=5)
+    ttk.Entry(frm, textvariable=v_workers, width=8).grid(row=row, column=3, sticky="w", padx=6, pady=5)
+    ttk.Label(frm, text="0 = 自动（按 CPU 核数）", foreground="#777").grid(row=row, column=4, columnspan=2, sticky="w", pady=5)
+
+    row += 1
+    ttk.Checkbutton(frm, text="允许局域网访问（0.0.0.0）", variable=v_lan).grid(row=row, column=1, sticky="w", padx=6, pady=5)
+    ttk.Checkbutton(frm, text="启动后自动打开浏览器", variable=v_browser).grid(row=row, column=2, columnspan=2, sticky="w", pady=5)
+
+    row += 1
+    btns = ttk.Frame(frm)
+    btns.grid(row=row, column=0, columnspan=6, sticky="w", pady=10)
+    b_start = ttk.Button(btns, text="启动服务", command=lambda: on_start())
+    b_start.pack(side="left", padx=(0, 8))
+    b_stop = ttk.Button(btns, text="停止服务", command=lambda: on_stop(), state="disabled")
+    b_stop.pack(side="left", padx=(0, 8))
+    b_open = ttk.Button(btns, text="打开页面", command=lambda: on_open(), state="disabled")
+    b_open.pack(side="left", padx=(0, 8))
+    ttk.Button(btns, text="保存设置", command=lambda: on_save()).pack(side="left", padx=(0, 8))
+
+    row += 1
+    lbl_state = ttk.Label(frm, text="● 已停止", font=("Microsoft YaHei UI", 11, "bold"))
+    lbl_state.grid(row=row, column=0, columnspan=6, sticky="w", pady=(6, 2))
+
+    row += 1
+    lbl_detail = tk.Label(frm, text="", justify="left", anchor="nw", foreground="#333")
+    lbl_detail.grid(row=row, column=0, columnspan=6, sticky="nsew", pady=4)
+    frm.rowconfigure(row, weight=1)
+    frm.columnconfigure(1, weight=1)
+
+    def read_form():
+        try:
+            port = int(v_port.get().strip())
+            if not (1 <= port <= 65535):
+                raise ValueError
+        except ValueError:
+            messagebox.showwarning("启动服务", "端口必须是 1～65535 之间的整数。", parent=root)
+            return None
+        ws = v_workers.get().strip()
+        try:
+            workers = 0 if ws == "" else int(ws)
+            if workers < 0 or workers > 32:
+                raise ValueError
+        except ValueError:
+            messagebox.showwarning("启动服务", "并发数必须是 0～32 之间的整数（0 表示自动）。", parent=root)
+            return None
+        return {
+            "port": port, "workers": workers,
+            "bind": "0.0.0.0" if v_lan.get() else "127.0.0.1",
+            "db": v_db.get().strip(), "auto_browser": bool(v_browser.get()),
+        }
+
+    def set_running(flag):
+        state["running"] = flag
+        b_start.config(state="disabled" if flag else "normal")
+        b_stop.config(state="normal" if flag else "disabled")
+        b_open.config(state="normal" if flag else "disabled")
+
+    def refresh():
+        if not state["running"]:
+            lbl_state.config(text="● 已停止")
+            lbl_detail.config(text=(
+                "点击「启动服务」开始提供检索服务。\n"
+                "数据库可点「自动查找」或「浏览…」指定 古籍总库.sqlite。\n"
+                "点「保存设置」写入 config.json，下次启动自动沿用。"))
+            return
+        port = state["port"]
+        bind = svc.bind_addr
+        if state["setup"]:
+            lbl_state.config(text="● 运行中（数据库配置模式）")
+            lbl_detail.config(text=(
+                "请在浏览器中打开配置页面，选择 古籍总库.sqlite 的位置：\n"
+                f"   http://127.0.0.1:{port}/setup.html\n"
+                "（加载成功后首页即可正常检索）"))
+            return
+        lines = ["● 服务运行中", f"本机访问：http://127.0.0.1:{port}/"]
+        if bind == "0.0.0.0":
+            ips = local_ips()
+            for ip in ips:
+                lines.append(f"局域网访问：http://{ip}:{port}/")
+            if not ips:
+                lines.append("局域网访问：未检测到可用的局域网 IP")
+        else:
+            lines.append("访问范围：仅本机（勾选「允许局域网访问」可供其他设备连接）")
+        try:
+            lines.append(f"书目：{STATS.get('total_books', 0):,} 部 / {STATS.get('total_chars', 0)/1e8:.2f} 亿字 / {STATS.get('total_bytes', 0)/1024**3:.2f} GB")
+        except Exception:
+            pass
+        pool_n = VERIFY_POOL._max_workers if VERIFY_POOL is not None else 0
+        lines.append(f"并发数：{pool_n}")
+        if state["db"]:
+            lines.append("数据库：" + state["db"])
+        if state["fallback"]:
+            lines.append(f"提示：请求的端口被占用，已自动改用 {port}")
+        lbl_state.config(text="● 服务运行中")
+        lbl_detail.config(text="\n".join(lines))
+
+    def ui_call(fn):
+        ui_queue.put(fn)
+
+    def pump():
+        try:
+            while True:
+                fn = ui_queue.get_nowait()
+                fn()
+        except queue.Empty:
+            pass
+        root.after(150, pump)
+
+    def worker_start(cfg_in):
+        global VERIFY_WORKERS, DB_PATH, HTML_PATH
+        try:
+            dbp = cfg_in["db"] or (locate_db(BASE) or "")
+            if not dbp or not Path(dbp).is_file():
+                raise RuntimeError("未找到数据库：请填写 古籍总库.sqlite 的完整路径。")
+            VERIFY_WORKERS = cfg_in["workers"]
+            _prepare_db(dbp)
+            svc.start(cfg_in["bind"], cfg_in["port"])
+            save_config(cfg_in)
+
+            def done():
+                state["db"] = dbp
+                state["port"] = svc.port
+                state["fallback"] = svc.fallback
+                state["setup"] = False
+                set_running(True)
+                refresh()
+                if cfg_in["auto_browser"]:
+                    webbrowser.open(f"http://127.0.0.1:{svc.port}/")
+
+            ui_call(done)
+        except Exception as exc:
+            ui_call(lambda e=exc: (set_running(False), refresh(),
+                                   messagebox.showerror("启动服务", "启动失败：\n" + str(e), parent=root)))
+
+    def on_start():
+        cfg_in = read_form()
+        if cfg_in is None:
+            return
+        if cfg_in["db"] == "":
+            cands = locate_db(BASE)
+            if cands:
+                cfg_in["db"] = cands
+                v_db.set(cands)
+        if cfg_in["db"] == "" or not Path(cfg_in["db"]).is_file():
+            messagebox.showwarning("启动服务", "未找到 古籍总库.sqlite。\n请点击「浏览…」选择数据库文件，或先点「自动查找」。", parent=root)
+            return
+        b_start.config(state="disabled")
+        lbl_state.config(text="● 正在载入数据库…")
+        lbl_detail.config(text="正在读取书目索引，请稍候（大库首次载入约需数秒）。")
+        root.update_idletasks()
+        threading.Thread(target=worker_start, args=(cfg_in,), daemon=True).start()
+
+    def on_stop():
+        def do_stop():
+            svc.stop()
+            set_running(False)
+            refresh()
+        threading.Thread(target=do_stop, daemon=True).start()
+
+    def on_open():
+        if not state["running"]:
+            return
+        u = f"http://127.0.0.1:{state['port']}/"
+        if state["setup"]:
+            u += "setup.html"
+        webbrowser.open(u)
+
+    def on_save():
+        cfg_in = read_form()
+        if cfg_in is None:
+            return
+        if save_config(cfg_in):
+            messagebox.showinfo("保存设置", "设置已保存到程序目录的 config.json，下次启动自动生效。", parent=root)
+
+    def on_scan():
+        found = locate_db(BASE)
+        if not found:
+            messagebox.showinfo("自动查找", "在程序目录及其上级目录中没有找到 古籍总库.sqlite。\n请点击「浏览…」手动选择数据库文件。", parent=root)
+            return
+        v_db.set(found)
+
+    def on_browse():
+        p = filedialog.askopenfilename(
+            parent=root, title="选择 古籍总库.sqlite",
+            filetypes=[("SQLite 数据库", "*.sqlite"), ("所有文件", "*.*")])
+        if p:
+            v_db.set(p)
+
+    def on_close():
+        if state["running"]:
+            if not messagebox.askokcancel("古籍总览", "服务正在运行，关闭窗口将停止服务。\n确定要退出吗？", parent=root):
+                return
+        svc.stop()
+        if VERIFY_POOL:
+            VERIFY_POOL.shutdown(wait=False)
+        root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", on_close)
+    pump()
+    refresh()
+    root.mainloop()
+
+
+def main():
+    global DB_PATH, HTML_PATH, VERIFY_WORKERS
+
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
+    except Exception:
+        pass
+
+    cfg = load_config()
+    ap = argparse.ArgumentParser(description="殆知阁·古籍总览 本地服务")
+    ap.add_argument("--port", type=int, default=cfg["port"], help="监听端口")
+    ap.add_argument("--bind", type=str, default=cfg["bind"], help="监听地址：0.0.0.0 允许局域网访问，127.0.0.1 仅限本机")
+    ap.add_argument("--db", type=str, default=cfg["db"], help="指定古籍总库.sqlite 的完整路径")
+    ap.add_argument("--workers", type=int, default=cfg["workers"], help="并发数（0=自动）")
+    ap.add_argument("--no-browser", action="store_true", help="不自动打开浏览器")
+    ap.add_argument("--gui", action="store_true", help="打开图形界面（无参数双击 exe 时也会自动打开）")
+    args = ap.parse_args()
+
+    if args.gui or (len(sys.argv) == 1 and _is_double_click_launch()):
+        run_gui()
+        return
+
+    if args.workers > 0:
+        VERIFY_WORKERS = args.workers
+
+    # 定位数据库
+    db_path = args.db.strip() if args.db else None
+    if not db_path:
+        db_path = locate_db(BASE)
+    if not db_path:
+        qlog(f"未找到 古籍总库.sqlite（已查找 {BASE} 及其上级目录）。")
+        qlog("进入数据库配置模式…")
+        DB_PATH = None
+        HTML_PATH = None
+        run_setup_mode(args.bind, args.port, args.no_browser)
+        return
+
+    # 定位 HTML
+    db_dir = Path(db_path).parent
+    html_candidate = db_dir / "古籍总览.html"
+    if html_candidate.is_file():
+        HTML_PATH = str(html_candidate)
+    else:
+        HTML_PATH = str(BASE / "古籍总览.html")
+
+    DB_PATH = db_path
+
+    # 加载
+    qlog("正在载入古籍目录与索引…")
+    load_library()
+    qlog(f"已载入 {STATS['total_books']:,} 部典籍 / {STATS['total_chars']/1e8:.2f} 亿字 / {STATS['total_bytes']/1024**3:.2f} GB")
+
+    # 启动
+    run_normal_mode(args.bind, args.port, args.no_browser)
 
 
 if __name__ == "__main__":
